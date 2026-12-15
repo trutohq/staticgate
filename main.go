@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"context"
+	"crypto/subtle"
 	"encoding/json"
 	"io"
 	"log"
@@ -56,7 +57,58 @@ func sanitizeHeaders(h http.Header) {
 	}
 }
 
-func validateTokenHeader(r *http.Request, expected string) bool {
+// maskSecret shows only the first and last 4 characters of a long value.
+func maskSecret(s string) string {
+	if len(s) > 8 {
+		return s[:4] + "..." + s[len(s)-4:]
+	}
+	return "***"
+}
+
+// loadAPIKeys returns every key the gate accepts: STATICGATE_API_KEY (used
+// as is, like before) followed by each entry of STATICGATE_API_KEYS
+// (comma-separated, spaces trimmed, empty entries ignored). Duplicates are
+// dropped. An empty result means every request is refused.
+func loadAPIKeys(getenv func(string) string) []string {
+	var keys []string
+	seen := make(map[string]struct{})
+	add := func(k string) {
+		if k == "" {
+			return
+		}
+		if _, ok := seen[k]; ok {
+			return
+		}
+		seen[k] = struct{}{}
+		keys = append(keys, k)
+	}
+	add(getenv("STATICGATE_API_KEY"))
+	for _, k := range strings.Split(getenv("STATICGATE_API_KEYS"), ",") {
+		add(strings.TrimSpace(k))
+	}
+	return keys
+}
+
+// tokenMatchesAny compares the token with every key in constant time and
+// does not stop at the first match.
+func tokenMatchesAny(token string, keys []string) bool {
+	matched := 0
+	for _, k := range keys {
+		matched |= subtle.ConstantTimeCompare([]byte(token), []byte(k))
+	}
+	return matched == 1
+}
+
+// manualRedirects reports whether the caller asked the gate not to follow
+// redirects: `Truto-Redirect: manual` or `Truto-Follow-Redirects: false`.
+func manualRedirects(r *http.Request) bool {
+	if strings.EqualFold(strings.TrimSpace(r.Header.Get("Truto-Redirect")), "manual") {
+		return true
+	}
+	return strings.EqualFold(strings.TrimSpace(r.Header.Get("Truto-Follow-Redirects")), "false")
+}
+
+func validateTokenHeader(r *http.Request, keys []string) bool {
 	token := strings.TrimSpace(r.Header.Get("Truto-StaticGate-Token"))
 	if token == "" {
 		logJSON(jsonLog{
@@ -65,15 +117,10 @@ func validateTokenHeader(r *http.Request, expected string) bool {
 		})
 		return false
 	}
-	isValid := token == expected
+	isValid := tokenMatchesAny(token, keys)
 	if !isValid {
 		// Log token info for debugging (masked for security)
-		maskedToken := ""
-		if len(token) > 8 {
-			maskedToken = token[:4] + "..." + token[len(token)-4:]
-		} else {
-			maskedToken = "***"
-		}
+		maskedToken := maskSecret(token)
 		logJSON(jsonLog{
 			Timestamp: time.Now().UTC().Format(time.RFC3339Nano),
 			Message:   "token validation failed: token mismatch",
@@ -187,7 +234,36 @@ func doRequestWithRedirects(
 	}
 }
 
-func forwardHandler(expectedToken string, httpClient *http.Client) http.HandlerFunc {
+// doRequestNoRedirects sends one request and returns the response as it
+// came, a 3xx included. The client must not follow redirects itself.
+func doRequestNoRedirects(
+	ctx context.Context,
+	client *http.Client,
+	method string,
+	targetURL *url.URL,
+	headers http.Header,
+	bodyBytes []byte,
+) (*http.Response, error) {
+	var body io.Reader
+	if len(bodyBytes) > 0 && method != http.MethodGet && method != http.MethodHead {
+		body = bytes.NewReader(bodyBytes)
+	}
+	req, err := http.NewRequestWithContext(ctx, method, targetURL.String(), body)
+	if err != nil {
+		return nil, err
+	}
+	req.Header = headers.Clone()
+	sanitizeHeaders(req.Header)
+	return client.Do(req)
+}
+
+func forwardHandler(apiKeys []string, httpClient *http.Client) http.HandlerFunc {
+	// A copy of the client that never follows redirects, for manual mode.
+	manualClient := *httpClient
+	manualClient.CheckRedirect = func(*http.Request, []*http.Request) error {
+		return http.ErrUseLastResponse
+	}
+
 	return func(w http.ResponseWriter, r *http.Request) {
 		start := time.Now()
 
@@ -205,7 +281,7 @@ func forwardHandler(expectedToken string, httpClient *http.Client) http.HandlerF
 			return
 		}
 
-		if expectedToken == "" || !validateTokenHeader(r, expectedToken) {
+		if len(apiKeys) == 0 || !validateTokenHeader(r, apiKeys) {
 			duration := time.Since(start)
 			writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "unauthorized"})
 			logJSON(jsonLog{
@@ -216,6 +292,12 @@ func forwardHandler(expectedToken string, httpClient *http.Client) http.HandlerF
 				Error:      "unauthorized",
 			})
 			return
+		}
+
+		// From here on, every response to a manual-mode request says so.
+		manual := manualRedirects(r)
+		if manual {
+			w.Header().Set("Truto-Redirect", "manual")
 		}
 
 		rawTarget := r.Header.Get("Truto-Target-URL")
@@ -266,15 +348,28 @@ func forwardHandler(expectedToken string, httpClient *http.Client) http.HandlerF
 		}
 		sanitizeHeaders(upstreamHeaders)
 
-		resp, finalURL, err := doRequestWithRedirects(
-			r.Context(),
-			httpClient,
-			r.Method,
-			targetURL,
-			upstreamHeaders,
-			payload,
-			10, // maxRedirects
-		)
+		var resp *http.Response
+		finalURL := targetURL
+		if manual {
+			resp, err = doRequestNoRedirects(
+				r.Context(),
+				&manualClient,
+				r.Method,
+				targetURL,
+				upstreamHeaders,
+				payload,
+			)
+		} else {
+			resp, finalURL, err = doRequestWithRedirects(
+				r.Context(),
+				httpClient,
+				r.Method,
+				targetURL,
+				upstreamHeaders,
+				payload,
+				10, // maxRedirects
+			)
+		}
 		duration := time.Since(start)
 		if err != nil {
 			writeJSON(w, http.StatusBadGateway, map[string]string{"error": "upstream request error"})
@@ -300,6 +395,10 @@ func forwardHandler(expectedToken string, httpClient *http.Client) http.HandlerF
 				w.Header().Add(k, v)
 			}
 		}
+		if manual {
+			// The gate's own marker wins over any upstream header of that name.
+			w.Header().Set("Truto-Redirect", "manual")
+		}
 		w.WriteHeader(resp.StatusCode)
 		_, _ = io.Copy(w, resp.Body)
 
@@ -323,19 +422,17 @@ func logJSON(entry jsonLog) {
 }
 
 func main() {
-	apiKey := getEnv("STATICGATE_API_KEY", "")
+	apiKeys := loadAPIKeys(os.Getenv)
 	port := getEnv("PORT", "80")
 
 	// Log API key info for debugging (masked for security)
-	maskedApiKey := ""
-	if apiKey != "" {
-		if len(apiKey) > 8 {
-			maskedApiKey = apiKey[:4] + "..." + apiKey[len(apiKey)-4:]
-		} else {
-			maskedApiKey = "***"
+	maskedApiKey := "(empty)"
+	if len(apiKeys) > 0 {
+		masked := make([]string, len(apiKeys))
+		for i, k := range apiKeys {
+			masked[i] = maskSecret(k)
 		}
-	} else {
-		maskedApiKey = "(empty)"
+		maskedApiKey = strings.Join(masked, " | ")
 	}
 	logJSON(jsonLog{
 		Timestamp: time.Now().UTC().Format(time.RFC3339Nano),
@@ -349,7 +446,7 @@ func main() {
 
 	srv := &http.Server{
 		Addr:              ":" + port,
-		Handler:           http.HandlerFunc(forwardHandler(apiKey, httpClient)),
+		Handler:           http.HandlerFunc(forwardHandler(apiKeys, httpClient)),
 		ReadTimeout:       30 * time.Second,
 		ReadHeaderTimeout: 30 * time.Second,
 		WriteTimeout:      120 * time.Second,
