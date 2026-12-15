@@ -9,7 +9,15 @@ Overview
 
 Environment Variables
 
-- `STATICGATE_API_KEY`: the Bearer token to accept.
+- `STATICGATE_API_KEY`: a token to accept in `Truto-StaticGate-Token`.
+- `STATICGATE_API_KEYS`: more tokens to accept, separated by commas
+  (for example `key-one,key-two`). Spaces around each token are removed and
+  empty entries are ignored. Use it to give each caller its own key, or to
+  add a new key before you remove an old one.
+- A request is accepted when its token matches any key from either variable.
+  You can set one variable or both. If neither gives a key, the server still
+  starts but refuses every request with 401 (`/up` excepted).
+- The startup log shows each key masked (first and last 4 characters only).
 - `PORT` (default `80`): server port.
 
 Build & Run
@@ -29,6 +37,27 @@ curl http://localhost:80/up
 curl -i \
   -H "Truto-StaticGate-Token: TOKEN" \
   -H "Truto-Target-URL: https://api.github.com/users/octocat" \
+  http://localhost:80
+```
+
+Redirects
+
+By default the gate follows redirects itself (up to 10) and returns the final
+response.
+
+To get the redirect back instead, send `Truto-Redirect: manual` or
+`Truto-Follow-Redirects: false` (header names and values are not
+case-sensitive). The gate then makes one upstream request and returns that
+response as it came: a 3xx keeps its status, `Location` header and body. Every
+response to such a request carries `Truto-Redirect: manual`, so the caller can
+see that the gate did not follow anything. The 401 for a bad token does not
+carry it.
+
+```bash
+curl -i \
+  -H "Truto-StaticGate-Token: TOKEN" \
+  -H "Truto-Target-URL: https://httpbin.org/redirect-to?url=/get" \
+  -H "Truto-Redirect: manual" \
   http://localhost:80
 ```
 
@@ -94,11 +123,13 @@ Create a `.env` file for deployment:
 
 ```bash
 echo "STATICGATE_API_KEY=your-secret-key-here" > .env
+# Optional: more keys
+echo "STATICGATE_API_KEYS=second-key,third-key" >> .env
 ```
 
 Notes
 
-- Removes hop-by-hop headers; forwards all headers except `Truto-*` prefixed headers.
+- Removes hop-by-hop headers; forwards all headers except `Truto-*` prefixed headers (so `Truto-Redirect` and `Truto-Follow-Redirects` never reach the target).
 - Logs requests in JSON with timing and status.
 - Service runs on port 80 by default (requires root or CAP_NET_BIND_SERVICE capability).
 - Environment file location: `/etc/staticgate/.env`
