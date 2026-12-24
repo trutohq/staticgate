@@ -412,6 +412,34 @@ func forwardHandler(apiKeys []string, httpClient *http.Client) http.HandlerFunc 
 	}
 }
 
+// All calls to one HTTP/2 host share a few connections. When such a connection
+// goes silent (the other side is gone and says nothing), Go keeps giving new
+// calls to it, and each one waits for the client's 60 s timeout, until Linux
+// drops the connection about 15 minutes later. On 23 and 24 December 2026 that
+// made hundreds of calls to graph.microsoft.com end in 502. So: a connection
+// that is quiet for http2QuietBeforePing gets a ping, and without an answer in
+// http2PingAnswer it is closed. Calls on it fail after 20 s at most, and the
+// next call opens a new connection. A slow answer is not cut off: a server that
+// is still working on it answers the ping.
+const (
+	http2QuietBeforePing = 15 * time.Second
+	http2PingAnswer      = 5 * time.Second
+)
+
+// newHTTPClient is the client for every upstream call: Go's default transport
+// plus the ping above.
+func newHTTPClient(quietBeforePing, pingAnswer time.Duration) *http.Client {
+	transport := http.DefaultTransport.(*http.Transport).Clone()
+	transport.HTTP2 = &http.HTTP2Config{
+		SendPingTimeout: quietBeforePing,
+		PingTimeout:     pingAnswer,
+	}
+	return &http.Client{
+		Transport: transport,
+		Timeout:   60 * time.Second,
+	}
+}
+
 func logJSON(entry jsonLog) {
 	b, err := json.Marshal(entry)
 	if err != nil {
@@ -440,9 +468,7 @@ func main() {
 		Error:     "API key: " + maskedApiKey + ", port: " + port,
 	})
 
-	httpClient := &http.Client{
-		Timeout: 60 * time.Second,
-	}
+	httpClient := newHTTPClient(http2QuietBeforePing, http2PingAnswer)
 
 	srv := &http.Server{
 		Addr:              ":" + port,
